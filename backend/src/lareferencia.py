@@ -20,6 +20,7 @@ DSpace ``dim`` profile and each institution is published as an OAI set.
 """
 
 from lxml import etree
+import logging
 import os
 import json
 import base64
@@ -48,6 +49,20 @@ METADATA_NAMESPACE = "http://www.dspace.org/xmlns/dspace/dim"
 
 _RECORDS_SUFFIX = "_records"
 _RECORDS_PREFIX = "dspace_"
+
+_logger = logging.getLogger(__name__)
+
+# Some source repositories publish items whose <dim:dim> has no <dim:field> at all
+# (e.g. oai:repositorio.unibague.edu.co:20.500.12313/5850): the item exists and is
+# not deleted, but its metadata is hidden. Serving it would hand harvesters an empty
+# <metadata>, so only records with at least one field, or deleted headers, are served.
+_RECORD = "OAI-PMH.GetRecord.record"
+SERVABLE_QUERY: Dict[str, Any] = {
+    "$or": [
+        {f"{_RECORD}.metadata.dim:dim.dim:field": {"$exists": True}},
+        {f"{_RECORD}.header.@status": "deleted"},
+    ]
+}
 
 
 def _oai_root():
@@ -207,7 +222,7 @@ def _append_record(parent_el, doc: dict, acronym: str):
             metadata_el.append(etree.fromstring(payload_xml.encode("utf-8")))
         except Exception:
             # Leave <metadata> empty rather than failing the whole page.
-            pass
+            _logger.warning("Could not serialize metadata of %s", doc.get("_id"), exc_info=True)
 
 
 # --------------------------------------------------------------------------
@@ -225,7 +240,9 @@ def identify():
     etree.SubElement(identify, _qn("protocolVersion")).text = "2.0"
     etree.SubElement(identify, _qn("adminEmail")).text = "grupocolav@udea.edu.co"
     etree.SubElement(identify, _qn("earliestDatestamp")).text = "2000-01-01T00:00:00Z"
-    etree.SubElement(identify, _qn("deletedRecord")).text = "no"
+    # Deleted headers are served when the source reported them, but deletions are
+    # not tracked for every record, so the support is transient.
+    etree.SubElement(identify, _qn("deletedRecord")).text = "transient"
     etree.SubElement(identify, _qn("granularity")).text = "YYYY-MM-DDThh:mm:ssZ"
 
     desc = etree.SubElement(identify, _qn("description"))
@@ -362,7 +379,7 @@ def _paginate(verb: str, args: Dict[str, Any]):
     last_id = state.get("last_id")
     served = int(state.get("served") or 0)
 
-    base_query = _date_filter(from_arg, until_arg)
+    base_query = {**_date_filter(from_arg, until_arg), **SERVABLE_QUERY}
 
     # completeListSize is computed once (on the first request) and then carried
     # in the token. It is skipped when a date filter is active, since the size
@@ -479,6 +496,13 @@ def get_record(args: Dict[str, Any]):
 
     if not doc:
         return _error("idDoesNotExist", "No record exists for this identifier", verb_attrs)
+    if not db[_collection_for(found_acronym)].find_one({"_id": identifier, **SERVABLE_QUERY}, {"_id": 1}):
+        # The item exists but its source publishes no metadata for it.
+        return _error(
+            "cannotDisseminateFormat",
+            f"No '{METADATA_PREFIX}' metadata is available for this item",
+            verb_attrs,
+        )
 
     root = _base_skeleton(verb_attrs)
     container = etree.SubElement(root, _qn("GetRecord"))
